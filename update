@@ -12,6 +12,9 @@
 #   • прочее заведомо слабое, не MT7621 -> 100 (fallback по имени модели).
 #   • всё остальное -> без лимита.
 #
+# Персональный фильтр: роутеры из ONLY_BLANC_MACS не получают серверы
+# Геодемы (*.cdn77.icu) — им остаются только серверы Бланка.
+#
 # Использование:  sh update.sh [restart]
 COMMAND="$1"
 CONFIG="/etc/config/podkop"
@@ -21,6 +24,11 @@ VLESS_URL="https://gist.githubusercontent.com/perspekt1va/1b7807389ed25f0fbbde02
 MT7621_LIMIT=50
 WEAK_PATTERN='mi router 4|ac2100|dir-2150|xiaomi.*gigabit|redmi.*(ac2100|gigabit)'
 WEAK_LIMIT=100
+
+# ── Персональный фильтр по MAC ─────────────────────────────────────────
+# MAC — маленькими буквами через пробел. Этим роутерам серверы Геодемы
+# не выдаём (нарушение правил провайдера: торренты), оставляем только Бланк.
+ONLY_BLANC_MACS="cc:d8:43:b4:30:7c"
 
 log() { echo "[$(date '+%F %T')] $*"; }
 
@@ -41,6 +49,33 @@ get_model() {
     ubus call system board 2>/dev/null | grep -o '"model"[^,]*' | head -n1 | sed 's/.*: *"//; s/".*//'
   elif [ -r /proc/device-tree/model ]; then tr -d '\0' < /proc/device-tree/model
   fi
+}
+
+# Все MAC-адреса интерфейсов, в нижнем регистре (по одному в строке).
+router_macs() {
+  for f in /sys/class/net/*/address; do
+    [ -r "$f" ] && tr 'A-F' 'a-f' < "$f" 2>/dev/null
+  done
+}
+
+# mac_in_list "<список через пробел>" — есть ли MAC этого роутера в списке.
+mac_in_list() {
+  [ -n "$1" ] || return 1
+  for _mac in $(router_macs); do
+    for _want in $1; do
+      [ "$_mac" = "$_want" ] && return 0
+    done
+  done
+  return 1
+}
+
+# Сервер Геодемы? (их пул живёт на *.cdn77.icu, в имени тоже бывает Geodema)
+is_geodema_link() {
+  case "$1" in
+    *cdn77.icu*) return 0 ;;
+    *[Gg][Ee][Oo][Dd][Ee][Mm][Aa]*) return 0 ;;
+  esac
+  return 1
 }
 
 # Надёжное определение SoC MT7621: сперва по железу (cpuinfo / device-tree),
@@ -134,6 +169,23 @@ if [ -z "$VLESS_LIST" ]; then
   echo "✗ Не удалось получить VLESS список (проверьте доступ к подписке)"
   exit 1
 fi
+
+# ── персональный фильтр: только Бланк (без серверов Геодемы) ────────────
+if mac_in_list "$ONLY_BLANC_MACS"; then
+  BD_TOTAL=$(printf '%s\n' "$VLESS_LIST" | grep -c 'vless://')
+  VLESS_LIST=$(printf '%s\n' "$VLESS_LIST" | while IFS= read -r _link; do
+    [ -n "$_link" ] || continue
+    is_geodema_link "$_link" && continue
+    printf '%s\n' "$_link"
+  done)
+  BD_LEFT=$(printf '%s\n' "$VLESS_LIST" | grep -c 'vless://')
+  log "MAC в списке «только Бланк»: убрано серверов Геодемы $((BD_TOTAL - BD_LEFT)), осталось $BD_LEFT."
+  if [ "$BD_LEFT" -eq 0 ]; then
+    echo "✗ После фильтра не осталось серверов — конфиг не трогаю"
+    exit 1
+  fi
+fi
+
 TOTAL=$(printf '%s\n' "$VLESS_LIST" | grep -c 'vless://')
 if [ "$LIMIT" -gt 0 ] && [ "$TOTAL" -gt "$LIMIT" ]; then
   VLESS_LIST=$(printf '%s\n' "$VLESS_LIST" | head -n "$LIMIT")
