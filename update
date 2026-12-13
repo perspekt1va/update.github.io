@@ -69,13 +69,35 @@ mac_in_list() {
   return 1
 }
 
-# Сервер Геодемы? (их пул живёт на *.cdn77.icu, в имени тоже бывает Geodema)
-is_geodema_link() {
-  case "$1" in
-    *cdn77.icu*) return 0 ;;
-    *[Gg][Ee][Oo][Dd][Ee][Mm][Aa]*) return 0 ;;
-  esac
+valid_ipv4() {
+  printf '%s\n' "$1" | awk -F. '
+    NR != 1 || NF != 4 { exit 1 }
+    { for (i=1; i<=4; i++) if ($i !~ /^[0-9]+$/ || length($i)>3 || $i+0>255) exit 1 }
+  '
+}
+
+public_ipv4() {
+  for endpoint in https://api.ipify.org https://ipv4.icanhazip.com; do
+    if command -v curl >/dev/null 2>&1; then
+      ip=$(curl -4fsS --max-time 6 "$endpoint" 2>/dev/null) || continue
+    else
+      ip=$(wget -q -T 6 -O- "$endpoint" 2>/dev/null) || continue
+    fi
+    valid_ipv4 "$ip" || continue
+    printf '%s\n' "$ip"
+    return 0
+  done
   return 1
+}
+
+restricted_wan() {
+  ubus call network.interface.wan status 2>/dev/null |
+    jsonfilter -e '@["ipv4-address"][*].address' 2>/dev/null |
+    grep -q '^195\.19\.121\.[0-9][0-9]*$'
+}
+
+blanc_only() {
+  grep -E '^vless://[^@/?#]+@(178\.214\.216|188\.72\.112)\.[0-9]{1,3}:[0-9]+([/?#]|$)'
 }
 
 # Надёжное определение SoC MT7621: сперва по железу (cpuinfo / device-tree),
@@ -171,15 +193,23 @@ if [ -z "$VLESS_LIST" ]; then
 fi
 
 # ── персональный фильтр: только Бланк (без серверов Геодемы) ────────────
-if mac_in_list "$ONLY_BLANC_MACS"; then
-  BD_TOTAL=$(printf '%s\n' "$VLESS_LIST" | grep -c 'vless://')
-  VLESS_LIST=$(printf '%s\n' "$VLESS_LIST" | while IFS= read -r _link; do
-    [ -n "$_link" ] || continue
-    is_geodema_link "$_link" && continue
-    printf '%s\n' "$_link"
-  done)
+ONLY_BLANC=0
+if mac_in_list "$ONLY_BLANC_MACS" || restricted_wan; then
+  ONLY_BLANC=1
+else
+  PUBLIC_IP=$(public_ipv4) || {
+    log "Не удалось определить внешний IPv4. Сохраняю текущий конфиг."
+    exit 1
+  }
+  case "$PUBLIC_IP" in
+    195.19.121.*) ONLY_BLANC=1 ;;
+  esac
+fi
+
+if [ "$ONLY_BLANC" = 1 ]; then
+  VLESS_LIST=$(printf '%s\n' "$VLESS_LIST" | blanc_only)
   BD_LEFT=$(printf '%s\n' "$VLESS_LIST" | grep -c 'vless://')
-  log "MAC в списке «только Бланк»: убрано серверов Геодемы $((BD_TOTAL - BD_LEFT)), осталось $BD_LEFT."
+  log "Только Бланк по MAC или подсети 195.19.121.0/24. Осталось серверов: $BD_LEFT."
   if [ "$BD_LEFT" -eq 0 ]; then
     echo "✗ После фильтра не осталось серверов — конфиг не трогаю"
     exit 1
