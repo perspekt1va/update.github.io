@@ -12,8 +12,8 @@
 #   • прочее заведомо слабое, не MT7621 -> 100 (fallback по имени модели).
 #   • всё остальное -> без лимита.
 #
-# Персональный фильтр: роутеры из ONLY_BLANC_MACS не получают серверы
-# Геодемы (*.cdn77.icu) — им остаются только серверы Бланка.
+# Персональный фильтр: роутеры из ONLY_BLANC_MACS и подсетей 31.44.52.0/24 и 195.19.121.0/24
+# получают Бланк, при его отсутствии — резерв Geodema.
 #
 # Использование:  sh update.sh [restart]
 COMMAND="$1"
@@ -93,7 +93,7 @@ public_ipv4() {
 restricted_wan() {
   ubus call network.interface.wan status 2>/dev/null |
     jsonfilter -e '@["ipv4-address"][*].address' 2>/dev/null |
-    grep -q '^195\.19\.121\.[0-9][0-9]*$'
+    grep -Eq '^(195\.19\.121|31\.44\.52)\.[0-9][0-9]*$'
 }
 
 blanc_only() {
@@ -202,17 +202,24 @@ else
     exit 1
   }
   case "$PUBLIC_IP" in
-    195.19.121.*) ONLY_BLANC=1 ;;
+    195.19.121.*|31.44.52.*) ONLY_BLANC=1 ;;
   esac
 fi
 
 if [ "$ONLY_BLANC" = 1 ]; then
-  VLESS_LIST=$(printf '%s\n' "$VLESS_LIST" | blanc_only)
-  BD_LEFT=$(printf '%s\n' "$VLESS_LIST" | grep -c 'vless://')
-  log "Только Бланк по MAC или подсети 195.19.121.0/24. Осталось серверов: $BD_LEFT."
-  if [ "$BD_LEFT" -eq 0 ]; then
-    echo "✗ После фильтра не осталось серверов — конфиг не трогаю"
-    exit 1
+  BLANC_LIST=$(printf '%s\n' "$VLESS_LIST" | blanc_only)
+  if [ -n "$BLANC_LIST" ]; then
+    VLESS_LIST="$BLANC_LIST"
+    log "По MAC или подсети выбран Бланк."
+  else
+    RESERVE=$(printf '%s\n' "$VLESS_LIST" | grep -Ei '^vless://[^@/?#]+@[^:/?#]+\.cdn77\.icu:[0-9]+([/?#]|$)')
+    if [ -z "$RESERVE" ]; then
+      log "Нет Бланка и резерва. Сохраняю текущий конфиг."
+      exit 1
+    fi
+    TORRENT=$(printf '%s\n' "$RESERVE" | grep -i '#.*torrent')
+    VLESS_LIST="${TORRENT:-$RESERVE}"
+    log "Бланк недоступен. Временный резерв — Geodema."
   fi
 fi
 
